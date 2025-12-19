@@ -1,0 +1,256 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aerovalue
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerovalue-config
+  namespace: aerovalue
+data:
+  DATABASE_HOST: postgres-service
+  DATABASE_PORT: "5432"
+  DATABASE_NAME: aerovalue
+  REDIS_HOST: redis-service
+  REDIS_PORT: "6379"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aerovalue-secrets
+  namespace: aerovalue
+type: Opaque
+stringData:
+  DATABASE_PASSWORD: changeme
+  OPENAI_API_KEY: sk-xxx
+
+---
+# PostgreSQL
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: aerovalue
+spec:
+  serviceName: postgres-service
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:15-alpine
+        ports:
+        - containerPort: 5432
+        env:
+        - name: POSTGRES_DB
+          valueFrom:
+            configMapKeyRef:
+              name: aerovalue-config
+              key: DATABASE_NAME
+        - name: POSTGRES_USER
+          value: aerovalue
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: aerovalue-secrets
+              key: DATABASE_PASSWORD
+        volumeMounts:
+        - name: postgres-storage
+          mountPath: /var/lib/postgresql/data
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+  volumeClaimTemplates:
+  - metadata:
+      name: postgres-storage
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 10Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-service
+  namespace: aerovalue
+spec:
+  selector:
+    app: postgres
+  ports:
+  - port: 5432
+  clusterIP: None
+
+---
+# Redis
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: aerovalue
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        ports:
+        - containerPort: 6379
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "250m"
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-service
+  namespace: aerovalue
+spec:
+  selector:
+    app: redis
+  ports:
+  - port: 6379
+
+---
+# API
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aerovalue-api
+  namespace: aerovalue
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: aerovalue-api
+  template:
+    metadata:
+      labels:
+        app: aerovalue-api
+    spec:
+      containers:
+      - name: api
+        image: aerovalue/api:latest
+        ports:
+        - containerPort: 8000
+        env:
+        - name: DATABASE_URL
+          value: postgresql://aerovalue:$(DATABASE_PASSWORD)@postgres-service:5432/aerovalue
+        - name: DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: aerovalue-secrets
+              key: DATABASE_PASSWORD
+        - name: REDIS_URL
+          value: redis://redis-service:6379/0
+        - name: OPENAI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: aerovalue-secrets
+              key: OPENAI_API_KEY
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aerovalue-api-service
+  namespace: aerovalue
+spec:
+  selector:
+    app: aerovalue-api
+  ports:
+  - port: 80
+    targetPort: 8000
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: aerovalue-api-hpa
+  namespace: aerovalue
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: aerovalue-api
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+
+---
+# Ingress
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aerovalue-ingress
+  namespace: aerovalue
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  tls:
+  - hosts:
+    - api.aerovalue.io
+    secretName: aerovalue-tls
+  rules:
+  - host: api.aerovalue.io
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: aerovalue-api-service
+            port:
+              number: 80
